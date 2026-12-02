@@ -1,6 +1,6 @@
 {
   "name": "android-touchscreen-installer",
-  "version": "0.3.0-rc.1",
+  "version": "0.3.0-rc.2",
   "description": "面向安装、调试与售后人员的安卓触摸屏 ADB 调试工具",
   "main": "out/main/index.js",
   "type": "module",

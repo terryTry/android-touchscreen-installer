@@ -6,6 +6,7 @@ import { basename, join } from 'node:path'
 import PQueue from 'p-queue'
 import type {
   AdbStatus,
+  ApkInstallMode,
   ApkInfo,
   AppSnapshot,
   CommandId,
@@ -85,11 +86,6 @@ interface WorkflowResult {
   suggestion?: string
   status?: 'success' | 'warning'
 }
-
-type FileTransferStreamMode =
-  | { mode: 'shell' }
-  | { mode: 'adbd' }
-  | { mode: 'su'; suPath: string }
 
 type SnapshotListener = (snapshot: AppSnapshot) => void
 
@@ -1236,7 +1232,8 @@ export class AppController {
         const result = await this.executeCommandNow(
           request.commandId,
           request.allowDowngrade === true,
-          request.systemDeploymentMode ?? 'system'
+          request.systemDeploymentMode ?? 'system',
+          request.installMode ?? 'auto'
         )
         this.completeOperation(result.summary, result.suggestion, result.status)
       } catch (error) {
@@ -1828,7 +1825,8 @@ export class AppController {
   private async executeCommandNow(
     commandId: CommandId,
     allowDowngrade: boolean,
-    systemDeploymentMode: SystemDeploymentMode
+    systemDeploymentMode: SystemDeploymentMode,
+    installMode: ApkInstallMode
   ): Promise<WorkflowResult> {
     switch (commandId) {
       case 'nav.back':
@@ -1842,9 +1840,9 @@ export class AppController {
           '已发送最近任务按键。'
         )
       case 'app.install':
-        return this.installApplication(allowDowngrade)
+        return this.installApplication(allowDowngrade, installMode)
       case 'app.replace':
-        return this.replaceApplication()
+        return this.replaceApplication(installMode)
       case 'app.deploySystem':
         return this.deploySystemApplication(systemDeploymentMode)
       case 'app.rollbackSystem':
@@ -1987,7 +1985,7 @@ export class AppController {
     return { summary: successMessage }
   }
 
-  private async installApplication(allowDowngrade: boolean): Promise<WorkflowResult> {
+  private async installApplication(allowDowngrade: boolean, installMode: ApkInstallMode): Promise<WorkflowResult> {
     const serial = this.requireSerial()
     const selected = this.requireApk()
     const installed = await this.queryInstalledPackage(serial, selected.info.packageName, true)
@@ -2015,7 +2013,7 @@ export class AppController {
       )
     }
 
-    const remotePath = await this.transferApk(serial, selected)
+    const remotePath = await this.transferApk(serial, selected, installMode)
     try {
       const verified = await this.installTransferredApk(
         serial,
@@ -2036,7 +2034,7 @@ export class AppController {
     }
   }
 
-  private async replaceApplication(): Promise<WorkflowResult> {
+  private async replaceApplication(installMode: ApkInstallMode): Promise<WorkflowResult> {
     const serial = this.requireSerial()
     const selected = this.requireApk()
     const device = this.snapshot.selectedDevice
@@ -2069,7 +2067,7 @@ export class AppController {
       )
     }
 
-    const remotePath = await this.transferApk(serial, selected)
+    const remotePath = await this.transferApk(serial, selected, installMode)
     let oldApplicationRemoved = false
     try {
       this.updateOperation('正在卸载签名冲突的旧应用…', '卸载旧应用', 72)
@@ -2130,29 +2128,63 @@ export class AppController {
 
   private async transferApk(
     serial: string,
-    selected: InspectedApk
+    selected: InspectedApk,
+    installMode: ApkInstallMode = 'auto'
   ): Promise<string> {
-    const remotePath = `/data/local/tmp/adb-tool-${selected.info.token.slice(0, 12)}.apk`
-    // 最多传输三次；只恢复当前 TCP 端点，不重启其他工具使用的 Server。
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      try {
-        await this.transferFile(serial, selected.path, remotePath, '传输 APK',
-          240_000, selected.path, selected.info.fileSize, true, true)
-        return remotePath
-      } catch (error) {
-        if (!(error instanceof TransferConnectionError)) throw error
-        if (attempt === 3 || !serial.includes(':')) {
-          throw new AppError('APK 传输因连接中断而停止，本次未执行安装。',
-            '自动恢复次数已用尽或当前为 USB 连接。请检查网络或 USB 连接后重试，请勿反复点击安装。')
+    const remoteDirectory = `/data/local/tmp/adb-tool-${randomUUID()}`
+    const remotePath = `${remoteDirectory}/app.apk`
+    const create = await this.runStep('创建安装临时目录',
+      ['shell', '-T', 'mkdir', '-m', '755', remoteDirectory], { serial, timeoutMs: 10_000 })
+    this.assertSuccess(create, '无法创建安装临时目录。')
+    try {
+      // 最多传输三次；只恢复当前 TCP 端点，不重启其他工具使用的 Server。
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          if (installMode === 'shell') {
+            await this.transferApkViaShell(serial, selected.path, remotePath, 240_000)
+          } else {
+            await this.transferFile(serial, selected.path, remotePath, '传输 APK',
+              240_000, selected.path, selected.info.fileSize, true, true)
+          }
+          this.updateOperation('APK 已传输完成，正在校验 SHA-256…', '校验 APK', null)
+          if (!(await this.remoteApkMatches(serial, remotePath, selected))) {
+            throw new AppError('APK 大小或 SHA-256 校验未通过，本次未执行安装。',
+              '请检查连接和文件完整性，并确认设备支持 stat 与 sha256sum；不要跳过校验。')
+          }
+          return remotePath
+        } catch (error) {
+          if (!(error instanceof TransferConnectionError)) throw error
+          if (attempt === 3 || !serial.includes(':')) {
+            throw new AppError('APK 传输因连接中断而停止，本次未执行安装。',
+              '自动恢复次数已用尽或当前为 USB 连接。请检查网络或 USB 连接后重试，请勿反复点击安装。')
+          }
+          this.updateOperation(`传输连接中断，正在恢复连接（${attempt}/2）。请保持设备联网。`, '恢复安装连接', null)
+          await this.recoverInstallConnection(serial)
+          this.updateOperation('连接已恢复，正在校验已传输的 APK，完整时无需重新发送。', '校验 APK', null)
+          if (await this.remoteApkMatches(serial, remotePath, selected)) return remotePath
+          this.updateOperation(`文件尚未完整传输，准备第 ${attempt + 1}/3 次传输。`, '重新传输 APK', null)
         }
-        this.updateOperation(`传输连接中断，正在恢复连接（${attempt}/2）。请保持设备联网。`, '恢复安装连接', null)
-        await this.recoverInstallConnection(serial)
-        this.updateOperation('连接已恢复，正在校验已传输的 APK，完整时无需重新发送。', '校验 APK', null)
-        if (await this.remoteApkMatches(serial, remotePath, selected)) return remotePath
-        this.updateOperation(`文件尚未完整传输，准备第 ${attempt + 1}/3 次传输。`, '重新传输 APK', null)
       }
+      throw new AppError('APK 传输未完成。', '请检查连接后重试。')
+    } catch (error) {
+      await this.cleanupTransferredApk(serial, remotePath)
+      throw error
     }
-    return remotePath
+  }
+
+  private async transferApkViaShell(
+    serial: string,
+    localPath: string,
+    remotePath: string,
+    timeoutMs: number
+  ): Promise<void> {
+    this.updateOperation('正在完整传输 APK，请保持连接…', '兼容传输 APK', null)
+    // 路径仅由工具生成的 UUID 构成；禁用 PTY，避免二进制内容被终端处理。
+    const result = await this.runStep('兼容传输 APK',
+      ['shell', '-T', `umask 022; cat > ${remotePath}`],
+      { serial, timeoutMs, inputFile: localPath }, localPath)
+    if (isConnectionFailure(result)) throw new TransferConnectionError('备用传输连接中断')
+    this.assertSuccess(result, '兼容传输 APK 失败。')
   }
 
   private async recoverInstallConnection(serial: string): Promise<void> {
@@ -2168,12 +2200,12 @@ export class AppController {
   }
 
   private async remoteApkMatches(serial: string, remotePath: string, selected: InspectedApk): Promise<boolean> {
-    const size = await this.runStep('校验 APK 大小', ['shell', 'stat', '-c', '%s', remotePath], { serial, timeoutMs: 10_000 })
+    const size = await this.runStep('校验 APK 大小', ['shell', '-T', 'stat', '-c', '%s', remotePath], { serial, timeoutMs: 10_000 })
     if (this.adbExecutionFailed(size) || size.stdout.trim() !== String(selected.info.fileSize)) return false
-    const digest = await this.runStep('校验 APK SHA-256', ['shell', 'sha256sum', remotePath], { serial, timeoutMs: 30_000 })
+    const digest = await this.runStep('校验 APK SHA-256', ['shell', '-T', 'sha256sum', remotePath], { serial, timeoutMs: 30_000 })
     if (this.adbExecutionFailed(digest)) return false
     const remoteHash = digest.stdout.trim().split(/\s+/)[0]
-    return remoteHash === await hashFile(selected.path)
+    return /^[a-fA-F0-9]{64}$/.test(remoteHash ?? '') && remoteHash?.toLowerCase() === await hashFile(selected.path)
   }
 
   private async transferFile(
@@ -2220,9 +2252,13 @@ export class AppController {
       this.assertSuccess(pushResult, `${operation}失败。`)
     }
 
-    const privileged = this.privilegedTransferMode(serial)
-    const streamMode: FileTransferStreamMode | null =
-      privileged ?? (allowShellStreamFallback ? { mode: 'shell' } : null)
+    if (allowShellStreamFallback) {
+      this.noteOperationWarning('标准 adb push 被设备拒绝，已自动切换为兼容安装传输。')
+      await this.transferApkViaShell(serial, localPath, remotePath, timeoutMs)
+      return
+    }
+
+    const streamMode = this.privilegedTransferMode(serial)
     if (!streamMode) {
       const device = this.snapshot.selectedDevice
       const suHint =
@@ -2236,11 +2272,9 @@ export class AppController {
     }
 
     const channelLabel =
-      streamMode.mode === 'shell'
-        ? 'shell 流式传输'
-        : streamMode.mode === 'su'
-          ? '已验证的 su 0 授权流式传输'
-          : '已验证的 adbd Root 授权流式传输'
+      streamMode.mode === 'su'
+        ? '已验证的 su 0 授权流式传输'
+        : '已验证的 adbd Root 授权流式传输'
     this.noteOperationWarning(
       `${operation}的标准 adb push 被设备拒绝，已改用${channelLabel}。`
     )
@@ -2324,7 +2358,7 @@ export class AppController {
     this.updateOperation('APK 已传输完成，正在等待设备安装结果。安装期间可能没有进度回报，请保持连接，无需重复安装。', '设备安装', null)
     const installResult = await this.runStep(
       '安装 APK',
-      ['shell', 'pm', 'install', ...installFlags, remotePath],
+      ['shell', '-T', 'pm', 'install', ...installFlags, remotePath],
       {
         serial,
         timeoutMs: 180_000
@@ -2341,7 +2375,7 @@ export class AppController {
           !(await this.remoteApkMatches(serial, path, selected))) {
         throw new AppError('安装响应中断，无法确认本次安装结果。', '已停止自动安装；请恢复稳定连接并刷新设备应用状态后再决定是否重试。')
       }
-    } else if (installResult.exitCode !== 0 || !/\bSuccess\b/i.test(installOutput)) {
+    } else if (this.adbExecutionFailed(installResult) || !/^Success$/m.test(installResult.stdout.replace(/\r/g, '').trim())) {
       const failedResult = { ...installResult, exitCode: installResult.exitCode || 1 }
       if (
         offerSignatureConflictRecovery &&
@@ -2940,7 +2974,7 @@ export class AppController {
   private async cleanupTransferredApk(serial: string, remotePath: string): Promise<void> {
     const result = await this.runStep(
       '清理安装临时文件',
-      ['shell', 'rm', '-f', remotePath],
+      ['shell', '-T', `rm -f ${remotePath} && rmdir ${remotePath.slice(0, remotePath.lastIndexOf('/'))}`],
       { serial, timeoutMs: 15_000 },
       undefined,
       false

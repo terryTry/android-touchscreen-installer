@@ -33,7 +33,8 @@ const componentSchema = z.string().trim().min(3).max(1_024)
 const operationIdSchema = z.uuid()
 const executeSchema = z.object({
   commandId: z.enum(COMMAND_IDS),
-  allowDowngrade: z.boolean().optional()
+  allowDowngrade: z.boolean().optional(),
+  installMode: z.enum(['auto', 'shell']).optional()
 })
 function assertTrustedSender(event: IpcMainInvokeEvent, window: BrowserWindow): void {
   if (
@@ -170,11 +171,11 @@ export function registerIpcHandlers(
   ipcMain.handle(IPC_CHANNELS.executeCommand, async (event, rawRequest: unknown) => {
     assertTrustedSender(event, window)
     const request = executeSchema.parse(rawRequest)
-    return controller.executeCommand(
-      request.allowDowngrade === undefined
-        ? { commandId: request.commandId }
-        : { commandId: request.commandId, allowDowngrade: request.allowDowngrade }
-    )
+    return controller.executeCommand({
+      commandId: request.commandId,
+      ...(request.allowDowngrade === undefined ? {} : { allowDowngrade: request.allowDowngrade }),
+      ...(request.installMode === undefined ? {} : { installMode: request.installMode })
+    })
   })
 
   ipcMain.handle(

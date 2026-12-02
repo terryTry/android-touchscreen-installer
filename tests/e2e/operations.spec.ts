@@ -62,6 +62,23 @@ test('安装确认、运行进度、忙碌互斥与成功结果', async ({ app, 
   await expect(page.getByRole('button', { name: 'Home', exact: true })).toBeEnabled()
 })
 
+test('兼容安装提交所选方式，取消不提交且忙碌时不能切换', async ({ app, page }) => {
+  const initial = apkSnapshot()
+  await app.open(initial)
+  const mode = page.getByRole('combobox', { name: '安装方式' })
+  await expect(mode).toHaveValue('auto')
+  await mode.selectOption('shell')
+  await page.getByRole('button', { name: '安装 / 更新' }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: '取消' }).click()
+  await app.expectCalls('executeCommand', [])
+  await app.reply('executeCommand', { ...initial, busy: true })
+  await page.getByRole('button', { name: '安装 / 更新' }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: '确认执行' }).click()
+  await app.expectCalls('executeCommand', [[{ commandId: 'app.install', allowDowngrade: false, installMode: 'shell' }]])
+  await expect(mode).toBeDisabled()
+  await expect(page.getByRole('button', { name: '安装 / 更新' })).toBeDisabled()
+})
+
 test('兼容性失败和非调试降级不可安装，调试降级需要明确开启', async ({ app, page }) => {
   const initial = apkSnapshot()
   await app.open({ ...initial, compatibility: { ...initial.compatibility!, ok: false, errors: ['设备 API 低于 APK 最低要求。'] } })
@@ -194,7 +211,7 @@ test('多个 HOME Activity 需选择导出组件后才能设置 Launcher', async
   const initial = apkSnapshot({ selectedApk: { ...apk, selectedHomeComponent: null, homeActivities: [...apk.homeActivities, secondHome, { name: 'PrivateHome', component: 'com.example.panel/.PrivateHome', exported: false }] } })
   await app.open(initial)
   await expect(page.getByRole('button', { name: '设为开机应用' })).toBeDisabled()
-  const select = page.locator('.apk-summary select')
+  const select = page.locator('.apk-summary .metadata-grid select')
   await expect(select.locator('option')).toHaveCount(3)
   await app.reply('selectHomeActivity', { ...initial, selectedApk: { ...initial.selectedApk!, selectedHomeComponent: secondHome.component } })
   await select.selectOption(secondHome.component)

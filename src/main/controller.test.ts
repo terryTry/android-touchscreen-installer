@@ -156,6 +156,12 @@ class FakeAdb implements AdbGateway {
   pushFailure: string | null = null
   pushFailuresRemaining = Infinity
   remoteHash = 'a'.repeat(64)
+  installedHash: string | null = null
+  hashUnavailable = false
+  corruptTransfer = false
+  installKeepsOldVersion = false
+  installOutput: string | null = null
+  cleanupFailure = false
   connectionRecoveryFails = false
   installResponseLost = false
   streamTransferFailure: string | null = null
@@ -233,7 +239,8 @@ class FakeAdb implements AdbGateway {
       args[0] === 'shell' &&
       args[1] === this.suPath &&
       args[2] === '0'
-    const effectiveArgs = isSuCommand ? ['shell', ...args.slice(3)] : args
+    const effectiveArgs = isSuCommand ? ['shell', ...args.slice(3)]
+      : args[0] === 'shell' && args[1] === '-T' ? ['shell', ...args.slice(2)] : args
     const command = effectiveArgs.join(' ')
     let stdout = ''
     let stderr = ''
@@ -429,15 +436,17 @@ ${hiddenSystemPaths.map((path) => `  Hidden system package:\n    codePath=${path
     } else if (command.startsWith(`shell appops set ${apkInfo.packageName} `)) {
       this.appOps.set(args.at(-2) ?? '', args.at(-1) ?? '')
     } else if (command.startsWith('shell sha256sum ')) {
-      stdout = `${this.remoteHash}  ${args.at(-1)}\n`
+      stdout = `${String(args.at(-1)).startsWith('/data/app/') ? this.installedHash ?? this.remoteHash : this.remoteHash}  ${args.at(-1)}\n`
+      if (this.hashUnavailable) { stderr = 'sha256sum: not found'; exitCode = 127 }
     } else if (command.startsWith('shell stat -c %s ')) {
       stdout = `${this.streamedFileSize ?? apkInfo.fileSize}\n`
-    } else if (command.startsWith('shell dd of=')) {
+    } else if (command.startsWith('shell dd of=') || command.startsWith('shell umask 022; cat > ')) {
       if (this.streamTransferFailure) {
         stderr = this.streamTransferFailure
         exitCode = 1
       } else {
         this.streamedFileSize = apkInfo.fileSize
+        if (!this.corruptTransfer) this.remoteHash = 'a'.repeat(64)
       }
     } else if (args[0] === 'push') {
       options.onOutput?.('[ 50%] pushing APK')
@@ -447,18 +456,19 @@ ${hiddenSystemPaths.map((path) => `  Hidden system package:\n    codePath=${path
         exitCode = 1
       } else {
         stdout = '1 file pushed'
+        if (!this.corruptTransfer) this.remoteHash = 'a'.repeat(64)
       }
     } else if (command.startsWith('shell pm install ')) {
       if (this.installFailure) {
         stderr = `Failure [${this.installFailure}]\n`
         exitCode = 1
       } else {
-        this.installedPackage = {
+        if (!this.installKeepsOldVersion) this.installedPackage = {
           installed: true,
           versionName: apkInfo.versionName,
           versionCode: apkInfo.versionCode
         }
-        stdout = this.installResponseLost ? '' : 'Success\n'
+        stdout = this.installResponseLost ? '' : this.installOutput ?? 'Success\n'
         if (this.installResponseLost) { stderr = 'adb: device offline'; exitCode = 1 }
       }
     } else if (command.startsWith('shell cmd package set-home-activity')) {
@@ -587,8 +597,11 @@ ${hiddenSystemPaths.map((path) => `  Hidden system package:\n    codePath=${path
       }
     } else if (command === 'shell sync') {
       stdout = ''
+    } else if (command.startsWith('shell mkdir -m 755 /data/local/tmp/adb-tool-')) {
+      stdout = ''
     } else if (command.startsWith('shell rm -f')) {
       stdout = ''
+      if (this.cleanupFailure) { stderr = 'Permission denied'; exitCode = 1 }
     } else {
       stderr = `未配置的测试命令：${command}`
       exitCode = 1
@@ -895,7 +908,7 @@ describe('主流程控制器', () => {
       unavailable: 0
     })
 
-    const installCall = adb.calls.find(({ args }) => args.join(' ').startsWith('shell pm install'))
+    const installCall = adb.calls.find(({ args }) => args.join(' ').startsWith('shell -T pm install'))
     expect(installCall?.args).toEqual(
       expect.arrayContaining(['shell', 'pm', 'install', '-r'])
     )
@@ -919,7 +932,7 @@ describe('主流程控制器', () => {
     await controller.executeCommand({ commandId: 'app.install' })
     expect(controller.getSnapshot().operation.status).toBe('success')
     expect(adb.calls.filter(({ args }) => args[0] === 'push')).toHaveLength(Number(pushes))
-    expect(adb.calls.some(({ args }) => args.join(' ').startsWith('shell dd'))).toBe(false)
+    expect(adb.calls.some(({ options }) => options.inputFile)).toBe(false)
     expect(adb.calls.some(({ args }) => args[0] === 'disconnect')).toBe(true)
     expect(adb.restartServerCalls).toBe(0)
   })
@@ -934,7 +947,7 @@ describe('主流程控制器', () => {
     adb.remoteHash = 'b'.repeat(64)
     await controller.executeCommand({ commandId: 'app.install' })
     expect(adb.calls.filter(({ args }) => args[0] === 'push')).toHaveLength(3)
-    expect(adb.calls.some(({ args }) => args.join(' ').startsWith('shell pm install'))).toBe(false)
+    expect(adb.calls.some(({ args }) => args.join(' ').startsWith('shell -T pm install'))).toBe(false)
     expect(controller.getSnapshot().operation.status).toBe('error')
   })
 
@@ -949,8 +962,8 @@ describe('主流程控制器', () => {
     await controller.executeCommand({ commandId: 'app.install' })
     expect(controller.getSnapshot().operation.summary).toContain('未能恢复')
     expect(adb.calls.filter(({ args }) => args[0] === 'push')).toHaveLength(1)
-    expect(adb.calls.some(({ args }) => args.join(' ').startsWith('shell dd'))).toBe(false)
-    expect(adb.calls.some(({ args }) => args.join(' ').startsWith('shell pm install'))).toBe(false)
+    expect(adb.calls.some(({ options }) => options.inputFile)).toBe(false)
+    expect(adb.calls.some(({ args }) => args.join(' ').startsWith('shell -T pm install'))).toBe(false)
   })
 
   it.each([['a'.repeat(64), 'success'], ['b'.repeat(64), 'error']])('安装响应丢失只回读实际 APK，不重复安装 (%s)', async (hash, status) => {
@@ -960,13 +973,94 @@ describe('主流程控制器', () => {
     await controller.connectTcp({ host: '192.168.1.20', port: 5555 })
     await controller.loadApk('/tmp/touchscreen.apk')
     adb.installResponseLost = true
-    adb.remoteHash = hash
+    adb.installedHash = hash
     await controller.executeCommand({ commandId: 'app.install' })
     expect(controller.getSnapshot().operation.status).toBe(status)
-    expect(adb.calls.filter(({ args }) => args.join(' ').startsWith('shell pm install'))).toHaveLength(1)
+    expect(adb.calls.filter(({ args }) => args.join(' ').startsWith('shell -T pm install'))).toHaveLength(1)
   })
 
-  it('设备拒绝标准 adb push 时使用已确认的 su 0 流式传输 APK', async () => {
+  it('兼容安装跳过 push/install，以独立目录顺序传输、校验、安装并清理', async () => {
+    const { controller, adb } = createController()
+    activeControllers.push(controller)
+    await controller.initialize()
+    await controller.loadApk('/tmp/中文 APK.apk')
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await controller.executeCommand({ commandId: 'app.install', installMode: 'shell' })
+      expect(controller.getSnapshot().operation.status).toBe('success')
+    }
+    expect(adb.calls.some(({ args }) => ['push', 'install', 'root'].includes(args[0]!))).toBe(false)
+    const transfers = adb.calls.filter(({ options }) => options.inputFile)
+    expect(transfers).toHaveLength(2)
+    expect(transfers[0]?.args).not.toEqual(transfers[1]?.args)
+    for (const transfer of transfers) {
+      expect(transfer.options).toMatchObject({ serial: DEVICE_SERIAL, inputFile: '/tmp/中文 APK.apk' })
+      expect(transfer.args.slice(0, 2)).toEqual(['shell', '-T'])
+      const remotePath = transfer.args[2]!.split(' > ')[1]!
+      expect(remotePath).toMatch(/^\/data\/local\/tmp\/adb-tool-[a-f0-9-]{36}\/app\.apk$/)
+      const streamIndex = adb.calls.indexOf(transfer)
+      const digestIndex = adb.calls.findIndex(({ args }) => args.includes('sha256sum') && args.includes(remotePath))
+      const installIndex = adb.calls.findIndex(({ args }) => args.includes('install') && args.includes(remotePath))
+      const cleanupIndex = adb.calls.findIndex(({ args }) => args.join(' ').includes(`rm -f ${remotePath} && rmdir `))
+      expect(digestIndex).toBeGreaterThan(streamIndex)
+      expect(installIndex).toBeGreaterThan(digestIndex)
+      expect(cleanupIndex).toBeGreaterThan(installIndex)
+      expect(adb.calls[installIndex]?.args).toEqual(['shell', '-T', 'pm', 'install', '-r', remotePath])
+    }
+  })
+
+  it.each(['hash', 'stream', 'signature', 'version', 'control-output'] as const)(
+    '兼容安装在 %s 失败时停止并清理，不自动重复安装', async (failure) => {
+      const { controller, adb } = createController()
+      activeControllers.push(controller)
+      if (failure === 'hash') adb.hashUnavailable = true
+      if (failure === 'stream') adb.streamTransferFailure = 'cat: Permission denied'
+      if (failure === 'signature') adb.installFailure = 'INSTALL_FAILED_UPDATE_INCOMPATIBLE'
+      if (failure === 'version') adb.installKeepsOldVersion = true
+      if (failure === 'control-output') adb.installOutput = '\u0000Success\u0001'
+      await controller.initialize()
+      await controller.loadApk('/tmp/touchscreen.apk')
+      await controller.executeCommand({ commandId: 'app.install', installMode: 'shell' })
+      expect(controller.getSnapshot().operation.status).toBe('error')
+      expect(adb.calls.filter(({ args }) => args.includes('install'))).toHaveLength(
+        failure === 'hash' || failure === 'stream' ? 0 : 1
+      )
+      expect(adb.calls.some(({ args }) => args.join(' ').includes('rm -f /data/local/tmp/'))).toBe(true)
+      if (failure === 'signature') {
+        expect(controller.getSnapshot().operation.recovery?.kind).toBe('signature-conflict')
+        expect(adb.calls.some(({ args }) => args[0] === 'uninstall')).toBe(false)
+      }
+    }
+  )
+
+  it('兼容安装成功但清理失败时报告警告', async () => {
+    const { controller, adb } = createController()
+    activeControllers.push(controller)
+    adb.cleanupFailure = true
+    await controller.initialize()
+    await controller.loadApk('/tmp/touchscreen.apk')
+    await controller.executeCommand({ commandId: 'app.install', installMode: 'shell' })
+    const operation = controller.getSnapshot().operation
+    expect(operation.status).toBe('warning')
+    expect(operation.summary).toContain('安装成功')
+    expect(operation.suggestion).toContain('残留文件')
+  })
+
+  it('备用传输同大小但 SHA-256 不一致时禁止安装并清理文件', async () => {
+    const { controller, adb } = createController()
+    activeControllers.push(controller)
+    adb.pushFailure = 'adb: error: reject push\n'
+    adb.remoteHash = 'b'.repeat(64)
+    adb.corruptTransfer = true
+    await controller.initialize()
+    await controller.loadApk('/tmp/touchscreen.apk')
+    await controller.executeCommand({ commandId: 'app.install' })
+    expect(controller.getSnapshot().operation.status).toBe('error')
+    expect(controller.getSnapshot().operation.summary).toContain('SHA-256')
+    expect(adb.calls.some(({ args }) => args.includes('install'))).toBe(false)
+    expect(adb.calls.some(({ args }) => args.join(' ').includes('rm -f /data/local/tmp/'))).toBe(true)
+  })
+
+  it('设备拒绝标准 adb push 时即使已确认 Root 也使用非 Root 兼容传输', async () => {
     const { controller, adb } = createController()
     activeControllers.push(controller)
     adb.suPath = '/system/xbin/su'
@@ -985,10 +1079,10 @@ describe('主流程控制器', () => {
     const snapshot = controller.getSnapshot()
     expect(snapshot.operation.status).toBe('warning')
     const streamIndex = adb.calls.findIndex(({ args }) =>
-      args.join(' ').startsWith('shell /system/xbin/su 0 dd of=')
+      args.join(' ').startsWith('shell -T umask 022; cat > ')
     )
     const installIndex = adb.calls.findIndex(({ args }) =>
-      args.join(' ').startsWith('shell pm install -r /data/local/tmp/')
+      args.join(' ').startsWith('shell -T pm install -r /data/local/tmp/')
     )
     expect(streamIndex).toBeGreaterThanOrEqual(0)
     expect(installIndex).toBeGreaterThan(streamIndex)
@@ -1012,7 +1106,7 @@ describe('主流程控制器', () => {
     expect(operation.status).toBe('warning')
     expect(operation.summary).toContain('安装成功')
     expect(
-      adb.calls.some(({ args }) => args.join(' ').startsWith('shell dd of='))
+      adb.calls.some(({ args }) => args.join(' ').startsWith('shell -T umask 022; cat > '))
     ).toBe(true)
     expect(
       adb.calls.some(({ args }) => args.join(' ').includes('/system/xbin/su 0 dd'))
@@ -1668,7 +1762,7 @@ describe('主流程控制器', () => {
       .map(({ args }) => args.join(' '))
     const uninstallIndex = replacementCommands.indexOf(`uninstall ${apkInfo.packageName}`)
     const installIndex = replacementCommands.findIndex((command) =>
-      command.startsWith('shell pm install /data/local/tmp/')
+      command.startsWith('shell -T pm install /data/local/tmp/')
     )
     expect(uninstallIndex).toBeGreaterThanOrEqual(0)
     expect(installIndex).toBeGreaterThan(uninstallIndex)

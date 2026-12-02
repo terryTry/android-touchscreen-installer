@@ -265,6 +265,7 @@ function App(): React.JSX.Element {
   const [applicationPickerOpen, setApplicationPickerOpen] = useState(false)
   const [applicationSearch, setApplicationSearch] = useState('')
   const [allowDowngrade, setAllowDowngrade] = useState(false)
+  const [compatInstall, setCompatInstall] = useState(false)
   const [pending, setPending] = useState<PendingConfirmation | null>(null)
   const [acknowledged, setAcknowledged] = useState(false)
   const [dragActive, setDragActive] = useState(false)
@@ -512,6 +513,9 @@ function App(): React.JSX.Element {
       window.adbTool.executeCommand({
         commandId,
         ...(commandId === 'app.install' ? { allowDowngrade } : {}),
+        ...((commandId === 'app.install' || commandId === 'app.replace') && compatInstall
+          ? { installMode: 'shell' as const }
+          : {}),
         ...(commandId === 'app.deploySystem'
           ? { systemDeploymentMode: pending.systemDeploymentMode }
           : {})
@@ -1182,6 +1186,15 @@ function App(): React.JSX.Element {
               )}
 
               <div className="install-row">
+                <select
+                  aria-label="安装方式"
+                  value={compatInstall ? 'shell' : 'auto'}
+                  onChange={(event) => setCompatInstall(event.target.value === 'shell')}
+                  disabled={snapshot.busy}
+                >
+                  <option value="auto">自动安装</option>
+                  <option value="shell">兼容安装（禁用 push）</option>
+                </select>
                 <ActionButton
                   primary
                   onClick={() => runCommand('app.install')}

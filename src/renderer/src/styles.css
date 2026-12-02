@@ -953,6 +953,7 @@ h1 {
 
 .install-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -962,6 +963,15 @@ h1 {
 .install-row > span {
   color: var(--muted);
   font-size: 12px;
+}
+
+.install-row select {
+  max-width: 100%;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: inherit;
 }
 
 .progress-row {

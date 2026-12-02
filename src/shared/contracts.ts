@@ -415,9 +415,12 @@ export interface TcpConnectRequest {
   port: number
 }
 
+export type ApkInstallMode = 'auto' | 'shell'
+
 export interface ExecuteCommandRequest {
   commandId: CommandId
   allowDowngrade?: boolean
+  installMode?: ApkInstallMode
   systemDeploymentMode?: SystemDeploymentMode
 }
 
